@@ -378,6 +378,25 @@ def test_an_operation_that_adopted_another_accounts_home_repairs_no_lock(tmp_pat
 
 
 @pytest.mark.platforms("linux", "macos")
+def test_discovery_returns_terminal_parked_verdict_for_a_parked_named_profile(tmp_path):
+    """A parked named profile with a live-owner gateway.lock: discovery answers profile_parked
+    instead of reading the stale lock as ``starting``."""
+    from gateway.runtime_ownership import ProfileOwnership
+    from hermes_cli import gateway_runtime as runtime
+
+    home = tmp_path / ".hermes" / "profiles" / "hazel"
+    owner = ProfileOwnership()
+    owner.reserve([home])
+    (home / "gateway.parked").touch()
+    try:
+        result = runtime.discover_gateway_endpoint(home, timeout=1.0)
+    finally:
+        owner.close()
+    assert (result.state, result.reason_code) == ("inaccessible", "profile_parked")
+    assert "gateway.parked" in result.detail and "hermes -p hazel gateway start" in result.detail
+
+
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("judged", ["own", "adopted-foreign", "overlay-home-moved"])
 def test_a_caller_loaded_before_the_repair_parameter_gets_the_same_decision(tmp_path, judged):
     """A running gateway can keep the previous ``gateway.control_resolve`` across ``hermes update`` and

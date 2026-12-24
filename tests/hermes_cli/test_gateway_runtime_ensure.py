@@ -550,6 +550,55 @@ def test_a_reserved_root_without_a_live_refusal_is_still_awaited(tmp_path, monke
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("marker", [True, False], ids=["parked", "unparked-control"])
+def test_ensure_returns_a_terminal_parked_verdict_not_a_starting_deadline(tmp_path, monkeypatch, marker):
+    """A parked named profile whose gateway.lock still names a live owner (the host multiplexer
+    that served it before ``gateway stop``) must not read as ``starting``: ensure answers
+    ``inaccessible/profile_parked`` at once, while an unparked profile keeps the lock's verdict."""
+    from gateway.runtime_ownership import ProfileOwnership
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_progress as progress
+
+    home = tmp_path / ".hermes" / "profiles" / "hazel"
+    owner = ProfileOwnership()
+    owner.reserve([home])  # a held gateway.lock naming this live process, as the host left behind
+    if marker:
+        (home / "gateway.parked").touch()
+    monkeypatch.setattr(runtime, "_update_fenced", lambda homes: False)
+    monkeypatch.setattr(progress, "_starting_owner_pid", lambda homes, child: None)
+    before = time.monotonic()
+    try:
+        result = runtime.ensure_gateway_runtime(home, timeout=0.5)
+    finally:
+        owner.close()
+    elapsed = time.monotonic() - before
+    if marker:
+        assert (result.state, result.reason_code) == ("inaccessible", "profile_parked")
+        assert "gateway.parked" in result.detail and "hermes -p hazel gateway start" in result.detail
+        assert elapsed < 0.5
+    else:
+        assert (result.state, result.reason_code) == ("starting", "deadline")
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_default_home_parked_marker_is_not_a_parked_verdict(tmp_path, monkeypatch):
+    """profiles_to_serve ignores gateway.parked for the default home; ensure does too."""
+    from gateway.runtime_ownership import ProfileOwnership
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_progress as progress
+
+    root = tmp_path / ".hermes"
+    owner = ProfileOwnership()
+    owner.reserve([root])
+    (root / "gateway.parked").touch()
+    monkeypatch.setattr(runtime, "_update_fenced", lambda homes: False)
+    monkeypatch.setattr(progress, "_starting_owner_pid", lambda homes, child: None)
+    try:
+        result = runtime.ensure_gateway_runtime(root, timeout=0.5)
+    finally:
+        owner.close()
+    assert (result.state, result.reason_code) == ("starting", "deadline")
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_dead_unmanaged_start_is_a_prompt_terminal_verdict(tmp_path, monkeypatch):
     """The one start this call requested exited without leaving an owner: report it with the
     redacted tail of that launch's own output (never an earlier run's), never `starting` until the

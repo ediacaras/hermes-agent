@@ -352,10 +352,34 @@ def _refused(home: Path, *, windows: bool = _NATIVE_WINDOWS) -> GatewayDiscovery
     return GatewayDiscovery("inaccessible", reason_code="authorization")
 
 
+def _parked_profile_verdict(home: Path) -> GatewayDiscovery | None:
+    """Terminal verdict for a named profile parked out of the host multiplexer.
+
+    ``hermes -p <name> gateway stop`` writes ``<home>/gateway.parked`` and unserves the profile;
+    the ``gateway.lock`` from when the multiplexer still served it can remain and name the live
+    multiplexer, which the lock probe reads as ``starting``. A parked named profile will never be
+    served again on this home without an explicit unpark, so waiting for that lock is wrong. The
+    marker is ignored for the default home (``profiles_to_serve`` says the same)."""
+    from hermes_constants import named_profile_home
+    profile_home = named_profile_home(home)
+    if profile_home is None:
+        return None
+    from hermes_cli.profiles import profile_is_parked
+    if not profile_is_parked(profile_home):
+        return None
+    name = profile_home.name
+    return GatewayDiscovery("inaccessible", reason_code="profile_parked",
+                            detail=f"profile '{name}' is parked (gateway.parked); "
+                                   f"unpark with: hermes -p {name} gateway start")
+
+
 def _missing_owner_verdict(home: Path, *, repair: bool | None = None) -> GatewayDiscovery:
-    """Discovery's verdict when no control socket answers for *home*: its lock state, plus the
-    repair for a lock another user left behind. The control socket's ``resolve-profile`` verb
-    answers an unserved secondary with this same verdict."""
+    """Discovery's verdict when no control socket answers for *home*: a parked named profile's
+    terminal verdict, else its lock state plus the repair for a lock another user left behind.
+    The control socket's ``resolve-profile`` verb answers an unserved secondary with this same
+    verdict."""
+    if (parked := _parked_profile_verdict(home)) is not None:
+        return parked
     state = _owner_state(home, decided(home, repair))
     if state == "inaccessible" and os.name != "nt":
         from gateway.runtime_ownership import unreadable_lock_recovery
