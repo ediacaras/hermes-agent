@@ -48,8 +48,11 @@ from gateway.platforms.tcp_site import start_tcp_site
 from gateway.platforms import webhook_replay
 from gateway.platforms.webhook_batch import (
     CronEventBatcher, handle_batch_control, queue_cron_event, run_cron_batch, validate_batch_config)
-from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
+from gateway.platforms.webhook_coalesce import (
+    DEFAULT_MAX_WAIT_SECONDS, WebhookCoalescer, validate_coalesce_config)
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
+from gateway.platforms.webhook_single_flight import (
+    DEFAULT_IDLE_SECONDS, ParkedEvent, SingleFlight, validate_single_flight_config)
 from gateway.platforms.webhook_mcp_events import (
     handle_mcp_event_control, mcp_event_delivery_id, render_mcp_event_prompt)
 from gateway.response_filters import is_autonomous_silence_response
@@ -299,6 +302,10 @@ class WebhookAdapter(BasePlatformAdapter):
         self._route_processor = WebhookRouteProcessor(script_timeout_seconds=self._script_timeout_seconds)
         # Opt-in per-route debounce of rapid same-entity events (route ``coalesce`` block). #92066
         self._coalescer = WebhookCoalescer(dispatch=self._spawn_agent_run, render=self._render_prompt)
+        # Opt-in per-entity session reuse (route ``single_flight: true``): a second event for one
+        # entity queues behind the live run as its next turn instead of opening a sibling session.
+        self._single_flight = SingleFlight(mint=self._sf_chat_id, admit=self._admit_parked_event,
+                                           track=self._track_background_task)
         # Opt-in queue of distinct events for one cron job run (cron_job route ``batch`` block).
         self._batcher = CronEventBatcher(run=lambda key, events: run_cron_batch(self, key, events), clock=time.time)
 
@@ -335,6 +342,7 @@ class WebhookAdapter(BasePlatformAdapter):
                                  f"exclusive: deliver_only pushes the rendered template as a message, cron_job fires "
                                  f"an existing cron job (which handles its own delivery).")
         validate_coalesce_config(name, route)
+        validate_single_flight_config(name, route)
         validate_batch_config(name, route)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -380,6 +388,7 @@ class WebhookAdapter(BasePlatformAdapter):
                 await runner.cleanup()
         finally:
             await self._coalescer.flush()  # buffered events are dispatched, not dropped, on shutdown/reconnect
+            await self._single_flight.flush()  # parked events are admitted, not dropped
             await self._batcher.flush_all()
             self._mark_disconnected()
             logger.info("[webhook] Disconnected")
@@ -549,6 +558,7 @@ class WebhookAdapter(BasePlatformAdapter):
         try:
             # Hot-reloaded from the request handler: a malformed block must skip the route, not 500 the request.
             validate_coalesce_config(name, route)
+            validate_single_flight_config(name, route)
             validate_batch_config(name, route)
         except ValueError as e:
             logger.warning("[webhook] Dynamic route '%s' skipped: %s", name, e)
@@ -737,8 +747,7 @@ class WebhookAdapter(BasePlatformAdapter):
         logger.info("[webhook] cron-trigger event=%s route=%s job=%s delivery=%s", event_type, route_name, job_ref,
                     delivery_id)
         task = asyncio.create_task(self._fire_cron_job(job_ref, event_context, route_name, profile))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._track_background_task(task)
         return web.json_response({"status": "accepted", "route": route_name, "cron_job": job_ref, "event": event_type,
                                   "delivery_id": delivery_id}, status=202)
 
@@ -846,6 +855,8 @@ class WebhookAdapter(BasePlatformAdapter):
         # See #67277.
         with self._profile_scope(profile):
             script = route_config.get("script")
+            deliver_only = route_config.get("deliver_only")  # ty: ignore[missing-union-attribute]
+            reader = "chat" if deliver_only else "agent"
             if script:
                 # Shells out (up to its timeout) — worker thread so the loop isn't blocked; to_thread
                 # copies contextvars so the profile scope follows.
@@ -855,8 +866,13 @@ class WebhookAdapter(BasePlatformAdapter):
                     logger.info("[webhook] script ignored event=%s route=%s", event_type, route_name)
                     return web.json_response({"status": "ignored", "reason": "script", "route": route_name})
                 payload = transformed_payload or payload
-            prompt = (render_mcp_event_prompt(self, route_config, payload, event_type, route_name)
-                      or self._render_prompt(route_config.get("prompt", ""), payload, event_type, route_name))
+
+            def render(limit: Optional[int] = None) -> str:
+                return (render_mcp_event_prompt(self, route_config, payload, event_type, route_name, reader, limit)
+                        or self._render_prompt(route_config.get("prompt", ""), payload, event_type, route_name,
+                                               reader=reader, limit=limit))
+
+            prompt = render()
             # cron_job routes: the job's own skills apply; the rendered prompt is only per-run context.
             if (skills := route_config.get("skills", [])) and not route_config.get("cron_job"):
                 prompt = self._apply_skills(prompt, skills)
@@ -868,18 +884,23 @@ class WebhookAdapter(BasePlatformAdapter):
         # the ledger cannot dedupe a provider retry or a replayed signed delivery; the route-scoped
         # guard (in memory, plus a receipt persisted before the effect so a restart
         # cannot re-arm it) is their replay defence.
-        non_durable = bool(route_config.get("deliver_only") or route_config.get("cron_job")
+        non_durable = bool(deliver_only or route_config.get("cron_job")
                            or isinstance(coalesce, dict))
         if non_durable and (refused := await self._claim_non_durable_delivery(delivery_identity, receipt_home, now)):
             return refused
         if route_config is not None and route_config.get("cron_job"):
             if isinstance(route_config.get("batch"), dict):
-                return await queue_cron_event(self, route_config, route_name, event_type, delivery_id, profile, prompt)
+                return await queue_cron_event(self, route_config, route_name, event_type, delivery_id, profile, prompt,
+                                              render)
             return self._handle_cron_trigger(prompt, route_config, route_name, event_type, delivery_id, profile)
-        if route_config.get("deliver_only"):
+        if deliver_only:
             return await self._handle_deliver_only(prompt, payload, route_config, route_name, event_type, delivery_id,
                                                    profile)
-        if isinstance(coalesce, dict) and self._coalescer.enqueue(
+        # single_flight: while the entity has a live run the event parks as its next turn instead of
+        # debouncing — the POST must answer ``queued``, not ``coalesced``. An idle lane still coalesces.
+        sf_lane = self._sf_lane(route_name, route_config, profile, payload, event_type)
+        if (sf_lane is None or not self._single_flight.busy(sf_lane)) \
+                and isinstance(coalesce, dict) and self._coalescer.enqueue(
                 route_name=route_name, coalesce=coalesce, payload=payload, event_type=event_type, prompt=prompt,
                 delivery_id=delivery_id, now=now, route_config=route_config, profile=profile):
             return web.json_response({"status": "coalesced", "route": route_name, "event": event_type,
@@ -903,6 +924,12 @@ class WebhookAdapter(BasePlatformAdapter):
             return _json_error("Admission unavailable; retry this delivery", 503)
         if outcome == "duplicate":
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
+        if outcome == "queued":
+            return web.json_response(  # ty: ignore[missing-union-attribute]
+                {"status": "queued", "route": route_name, "event": event_type, "delivery_id": delivery_id},
+                status=202)
+        if outcome == "queue_full":
+            return _json_error("single-flight queue is full; retry this delivery", 429)
         return web.json_response({"status": "accepted", "route": route_name, "event": event_type,
                                   "delivery_id": delivery_id}, status=202)
 
@@ -914,21 +941,26 @@ class WebhookAdapter(BasePlatformAdapter):
         (*superseded* too), so a resend of any of them is processed, not answered as a duplicate."""
         async def _admit_or_log():
             outcome = await self._admit_agent_run(payload, prompt, delivery_id, now, route_config=route_config,
-                                                  route_name=route_name, profile=profile, event_type=event_type)
+                                                  route_name=route_name, profile=profile, event_type=event_type,
+                                                  superseded=superseded)
             if outcome is None:
                 logger.error("[webhook] Coalesced delivery %s on route %s was not admitted", delivery_id, route_name)
                 await self._release_deliveries(profile, route_name, (*superseded, delivery_id))
         task = asyncio.create_task(_admit_or_log())
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._track_background_task(task)
         return task
 
-    def _admission_source(self, route_name: str, profile, delivery_id: str):
+    def _track_background_task(self, task: asyncio.Task) -> None:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def _admission_source(self, route_name: str, profile, delivery_id: str, chat_id: Optional[str] = None):
         """The ``SessionSource`` admission builds for one delivery, ``profile_routes`` resolved on it.
         The edge's coalesced-route check (``parked_profile_refusal``) asks this same source, so a
-        route rule matches there exactly when it matches at admission."""
+        route rule matches there exactly when it matches at admission. *chat_id* overrides the
+        per-delivery session key (single-flight lanes admit into the entity's shared chat id)."""
         identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
-        source = self.build_source(chat_id=identity.session_chat_id, chat_name=f"webhook/{route_name}",
+        source = self.build_source(chat_id=chat_id or identity.session_chat_id, chat_name=f"webhook/{route_name}",
                                    chat_type="webhook", user_id=f"webhook:{route_name}", user_name=route_name)
         if profile and isinstance(profile, str):
             # The ``/p/<profile>/`` prefix names the profile and wins over ``profile_routes``; the
@@ -938,15 +970,88 @@ class WebhookAdapter(BasePlatformAdapter):
             source.profile_route_rejected, source._rejected_route_profile = False, None
         return source
 
+    @staticmethod
+    def _sf_chat_id(mint_args: tuple, generation: int) -> str:
+        """The session chat id a single-flight lane admits into, stable per (profile, route, entity,
+        generation): the delivery slot carries the entity key, so ``route_from_chat_id`` and the
+        identity's own checks still read the lane's session key."""
+        profile, route_name, entity = mint_args
+        return _WebhookDeliveryIdentity.from_parts(
+            profile, route_name, f"single-flight|{entity}|gen:{generation}").session_chat_id
+
+    def _sf_lane(self, route_name: str, route_config: Optional[dict], profile, payload: Any, event_type: str):
+        """The entity's single-flight lane, or None: flag off, or ``coalesce.key`` did not resolve —
+        an event that cannot name its entity keeps its own per-delivery session unchanged."""
+        if not isinstance(route_config, dict) or route_config.get("single_flight") is not True:
+            return None
+        coalesce = route_config.get("coalesce")
+        key = coalesce.get("key") if isinstance(coalesce, dict) else None
+        if not key:
+            return None
+        entity = self._coalescer.group_key(route_name, key, payload, event_type)
+        if entity is None:
+            return None
+        idle = float(route_config.get("single_flight_idle_seconds", DEFAULT_IDLE_SECONDS))
+        return self._single_flight.lane(f"{profile or 'default'}|{route_name}|{entity}",
+                                        mint_args=(profile, route_name, entity), idle_seconds=idle)
+
     async def _admit_agent_run(self, payload: Any, prompt: str, delivery_id: str, now: float, *, route_config: dict,
-                               route_name: str, profile, event_type: str,
-                               pre_upgrade_id: Optional[str] = None) -> Optional[str]:
-        """Record delivery info and admit the run through the durable producer (shared by the immediate
-        and coalesced paths). ``"accepted"`` / ``"duplicate"``, or None when admission failed.
-        *pre_upgrade_id* (``_pre_upgrade_delivery_id``) finds a receipt an earlier build committed."""
+                               route_name: str, profile, event_type: str, pre_upgrade_id: Optional[str] = None,
+                               superseded: tuple = ()) -> Optional[str]:
+        """single_flight decision, then the keyed admission. ``"accepted"`` / ``"duplicate"`` /
+        ``"queued"`` / ``"queue_full"``, or None when admission failed. *superseded* carries a
+        coalesced batch's earlier delivery ids so a failed admission can give them back too."""
+        lane = self._sf_lane(route_name, route_config, profile, payload, event_type)
+        if lane is not None and self._single_flight.busy(lane):
+            coalesce = route_config.get("coalesce")
+            max_wait = float(coalesce.get("max_wait_seconds", DEFAULT_MAX_WAIT_SECONDS)) \
+                if isinstance(coalesce, dict) else DEFAULT_MAX_WAIT_SECONDS
+            item = ParkedEvent(payload=payload, prompt=prompt, delivery_id=delivery_id, now=now,
+                               deadline=now + max_wait,
+                               dispatch_kwargs={"route_config": route_config, "route_name": route_name,
+                                                "profile": profile, "event_type": event_type,
+                                                "pre_upgrade_id": pre_upgrade_id, "superseded": superseded})
+            if not self._single_flight.park(lane, item):
+                logger.warning("[webhook] single-flight queue full on %s — refusing delivery %s",
+                               lane.key, delivery_id)
+                await self._release_deliveries(profile, route_name, (*superseded, delivery_id))
+                return "queue_full"
+            logger.info("[webhook] delivery %s queued behind the entity's live run (lane=%s session=%s)",
+                        delivery_id, lane.key, self._single_flight.session_id(lane))
+            return "queued"
+        return await self._admit_agent_run_keyed(
+            payload, prompt, delivery_id, now, route_config=route_config, route_name=route_name,
+            profile=profile, event_type=event_type, pre_upgrade_id=pre_upgrade_id,
+            chat_id=lane.chat_id if lane is not None else None, lane=lane)
+
+    async def _admit_parked_event(self, lane, item: ParkedEvent) -> Optional[str]:
+        """The pump's admit callback: a parked event lands in the lane's CURRENT session chat id (the
+        live run's session on drain, a fresh generation after a wait-bound bump). A failed admission
+        gives back its delivery ids so a resend of any of them is processed."""
+        kw = item.dispatch_kwargs
+        outcome = await self._admit_agent_run_keyed(
+            item.payload, item.prompt, item.delivery_id, item.now,
+            route_config=kw["route_config"], route_name=kw["route_name"], profile=kw["profile"],
+            event_type=kw["event_type"], pre_upgrade_id=kw["pre_upgrade_id"], chat_id=lane.chat_id, lane=lane)
+        if outcome is None:
+            logger.error("[webhook] Parked delivery %s on route %s was not admitted",
+                         item.delivery_id, kw["route_name"])
+            await self._release_deliveries(kw["profile"], kw["route_name"],
+                                           (*kw["superseded"], item.delivery_id))
+        return outcome
+
+    async def _admit_agent_run_keyed(self, payload: Any, prompt: str, delivery_id: str, now: float, *, route_config: dict,
+                                     route_name: str, profile, event_type: str,
+                                     pre_upgrade_id: Optional[str] = None, chat_id: Optional[str] = None,
+                                     lane=None) -> Optional[str]:
+        """Record delivery info and admit the run through the durable producer (shared by the immediate,
+        coalesced and parked paths). ``"accepted"`` / ``"duplicate"``, or None when admission failed.
+        *pre_upgrade_id* (``_pre_upgrade_delivery_id``) finds a receipt an earlier build committed;
+        *chat_id*/*lane* carry a single-flight entity session instead of a per-delivery one."""
         # (profile, route, delivery_id) in the session key → concurrent webhooks get independent runs.
+        # single_flight instead keys on (profile, route, entity, generation) → one session per entity.
         identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
-        session_chat_id = identity.session_chat_id
+        session_chat_id = chat_id or identity.session_chat_id
         # ``profile`` rides along so the reply leg (``send`` → ``_deliver_cross_platform``) egresses through
         # THIS profile's adapter, home channel and secrets — not the first profile that has the platform.
         self._delivery_info[session_chat_id] = {
@@ -957,7 +1062,7 @@ class WebhookAdapter(BasePlatformAdapter):
         self._delivery_info_created[session_chat_id] = now
         self._delivery_info_order.append((now, session_chat_id))
         self._prune_delivery_info(now)
-        source = self._admission_source(route_name, profile, delivery_id)
+        source = self._admission_source(route_name, profile, delivery_id, chat_id=session_chat_id)
         # The prompt renders the provider's fields: a leading "/" is text for the agent, never a command.
         event = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=source, raw_message=payload,
                              message_id=delivery_id, timestamp=datetime.fromtimestamp(0, UTC),
@@ -987,15 +1092,23 @@ class WebhookAdapter(BasePlatformAdapter):
                 await self._deliver_to(snapshot_destination(self, self._delivery_info.get(session_chat_id)),
                                        session_chat_id, reply)
             return "accepted"
+        sf_gen, sf_idle = None, 0.0
+        if lane is not None:
+            # Mark live BEFORE returning so the very next event for this entity parks; the row's
+            # settlement drops it again (``_finalize_delivery`` → ``SingleFlight.settled``).
+            sf_gen = self._single_flight.admitted(lane, session_chat_id, receipt.ref.session_id)
+            sf_idle = lane.idle_seconds
+            logger.info("[webhook] delivery %s admitted into single-flight session %s (lane=%s)",
+                        delivery_id, receipt.ref.session_id, lane.key)
         from gateway.session_authorities import active_authority, authority_for_profile_id
         runner = self._message_handler.__self__
         authority = authority_for_profile_id(runner, receipt.ref.profile_id) or active_authority(runner)
-        task = asyncio.create_task(self._finalize_delivery(event, authority, receipt))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task = asyncio.create_task(self._finalize_delivery(event, authority, receipt,
+                                                           sf_gen=sf_gen, sf_idle=sf_idle))
+        self._track_background_task(task)
         return "accepted"
 
-    async def _finalize_delivery(self, event, authority, receipt):
+    async def _finalize_delivery(self, event, authority, receipt, *, sf_gen=None, sf_idle=0.0):
         from dataclasses import asdict
         from gateway.platforms.api_server_store import authority_store
         try:
@@ -1006,7 +1119,17 @@ class WebhookAdapter(BasePlatformAdapter):
                     asyncio.get_running_loop().create_future())
                 await asyncio.shield(waiter)
                 row = admissions.get(admission_id=receipt.admission_id)
+            if sf_gen is not None:
+                # The lane drains FIRST — a parked event is admitted while this task sleeps out the
+                # idle window — then a stale close is a no-op: end_after_settlement requires every
+                # admission terminal on this generation, and the late admission has neither.
+                self._single_flight.settled(sf_gen)
             event._webhook_receipt = (authority, authority._receipt(asdict(row)))
+            if sf_idle:
+                # single_flight: hold the entity session open for the reuse window, so an event that
+                # lands within ``single_flight_idle_seconds`` of the last turn joins it instead of
+                # paying a fresh session.
+                await asyncio.sleep(sf_idle)
             await self._end_webhook_session(event, event.source.chat_id)
         except Exception:
             logger.exception("[webhook] Could not finalize admitted delivery %s", receipt.admission_id)
@@ -1088,17 +1211,27 @@ class WebhookAdapter(BasePlatformAdapter):
 
     # --- Prompt rendering ---
 
-    def _render_prompt(self, template: str, payload: dict, event_type: str, route_name: str) -> str:
+    def _render_prompt(self, template: str, payload: dict, event_type: str, route_name: str, *,
+                       reader: str = "value", values: Optional[dict[str, str]] = None,
+                       limit: Optional[int] = None) -> str:
         """Render a prompt template with dot-notation payload access (``{pull_request.title}``);
-        ``{__raw__}`` dumps the whole payload as indented JSON (truncated to 4000 chars)."""
-        if not template:
-            truncated = json.dumps(payload, indent=2)[:4000]
-            return f"Webhook event '{event_type}' on route '{route_name}':\n\n```json\n{truncated}\n```"
+        ``{__raw__}`` dumps the whole payload as indented JSON. *values* pre-fills placeholders.
 
-        def _resolve(match: re.Match) -> str:
-            key = match.group(1)
+        *reader* decides what happens to a large payload. ``agent``: whole up to *limit* (the tool-result
+        limit) for the prompt, beyond it the largest JSON dumps become a preview plus a saved file; a text
+        field stays whole, because the default webhook toolset cannot open files. ``chat``: posted
+        to people, so JSON dumps are cut with a visible marker and never name a file on this host.
+        ``value``: a delivery target or grouping key, cut without a marker."""
+        def _dump(key: str, value: Any, cap: int) -> str:
+            text = json.dumps(value, indent=2)
+            dumps.add(key)
+            if reader == "agent" or len(text) <= cap:
+                return text
+            return text[:cap] + (f"\n[cut: the first {cap:,} of {len(text):,} characters]" if reader == "chat" else "")
+
+        def _value(key: str) -> str:
             if key == "__raw__":
-                return json.dumps(payload, indent=2)[:4000]
+                return _dump(key, payload, 4000)
             if key == "event_type":
                 return event_type
             value: Any = payload
@@ -1106,9 +1239,37 @@ class WebhookAdapter(BasePlatformAdapter):
                 if not isinstance(value, dict):
                     return f"{{{key}}}"
                 value = value.get(part, f"{{{key}}}")
-            return json.dumps(value, indent=2)[:2000] if isinstance(value, (dict, list)) else str(value)
+            return _dump(key, value, 2000) if isinstance(value, (dict, list)) else str(value)
 
-        return _TEMPLATE_KEY_RE.sub(_resolve, template)
+        if not template:
+            # Not a template: event and route names are data, so only the payload is a placeholder.
+            before, after = f"Webhook event '{event_type}' on route '{route_name}':\n\n```json\n", "\n```"
+            return before + self._render_prompt("{__raw__}", payload, event_type, route_name, reader=reader,
+                                                limit=limit) + after
+        rendered = dict(values or {})
+        dumps = set(rendered)
+        for match in _TEMPLATE_KEY_RE.finditer(template):
+            if match.group(1) not in rendered:
+                rendered[match.group(1)] = _value(match.group(1))
+
+        def _fill() -> str:
+            return _TEMPLATE_KEY_RE.sub(lambda match: rendered[match.group(1)], template)
+
+        prompt = _fill()
+        if reader == "agent" and dumps:
+            from agent.hook_output_spill import DEFAULT_MAX_CHARS, INJECTED_PREVIEW_CHARS, spill_injected
+            limit = limit or DEFAULT_MAX_CHARS
+            share = min(8 * INJECTED_PREVIEW_CHARS, limit // (3 * len(dumps)))
+            # Per value, never the finished prompt: the route's own instructions stay in full.
+            for key in sorted(dumps, key=lambda k: len(rendered[k]), reverse=True):
+                if len(prompt) <= limit:
+                    break
+                head = max(share, 3200 if key == "__raw__" else 1600)  # both ends: at least the caps in _value
+                rendered[key] = spill_injected(rendered[key], source="webhook payload" if key == "__raw__"
+                                               else f"webhook payload field {key}",
+                                               limit=head + head // 4, head=head, tail=head // 4)
+                prompt = _fill()
+        return prompt
 
     def _render_delivery_extra(self, extra: dict, payload: dict) -> dict:
         """Render delivery_extra template values with payload data."""
