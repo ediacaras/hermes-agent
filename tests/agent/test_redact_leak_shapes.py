@@ -140,6 +140,41 @@ class TestDatabaseClientCredentials:
         _assert_unchanged(text)
 
 
+class TestConnectionStringLookups:
+    """benthos#832: a ``password=$T`` lookup is not a credential. Rendering it as ``***`` told
+    every read-back the file held the mask, and a rewrite copied ``***`` into a new command —
+    the stored value really became ``***``. In code surfaces the lookup stays verbatim;
+    real literals beside it stay masked."""
+
+    @pytest.mark.parametrize("text", [
+        "username=devin-ediacaras; password=$T",
+        "!f() { echo username=devin-ediacaras; echo password=$T; }; f",
+        "echo username=devin-ediacaras; echo password=${T};",
+        'username=devin; password="$T"',
+        "username=devin; password=%DB_PASS%",
+        "username=devin; password=<password>",
+        "Server=db;User Id=sa;Password=${DB_PASS};Database=x",
+    ])
+    def test_lookup_kept(self, text):
+        assert redact_sensitive_text(text, force=True, file_read=True) == text
+        assert redact_terminal_output(text, "cat .git/config", force=True) == text
+
+    @pytest.mark.parametrize("text, secret", [
+        ("username=devin; password=hunter2", "hunter2"),
+        ("username=devin; password=$ecret", "$ecret"),
+        ("username=devin; password=$dbpass", "$dbpass"),
+        ("host=db user=app password=a;b dbname=x", "a;b"),
+        ("host=db user=app password=$T;x dbname=y", "$T;x"),
+    ])
+    def test_literals_still_masked(self, text, secret):
+        assert secret not in redact_sensitive_text(text, force=True, file_read=True)
+        assert "***" in redact_sensitive_text(text, force=True, file_read=True)
+
+    def test_lookup_masked_outside_code_surfaces(self):
+        # The exemption rides the code_file gate: prose and secret-file surfaces still mask.
+        assert "***" in redact_sensitive_text("username=x; password=$T", force=True)
+
+
 class TestUserinfoAndBasicPairs:
     """#125680: ``scheme://user:pass@`` userinfo, and ``NAME=user:pass`` at force boundaries."""
 

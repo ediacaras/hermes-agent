@@ -7,6 +7,8 @@ stays in agent/redact.py.
 
 import re
 
+from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE
+
 
 # Azure connection-string keys. They are ``Name=value`` inside a quoted string, so
 # every ENV pass declines them: the name is mixed case and carries no underscore boundary.
@@ -161,6 +163,15 @@ def _redact_kv_connection_line(line: str, code_file: bool) -> str:
         if code_file and bare.startswith(("{", "${")) and bare.endswith("}") and (
                 not semicolon or bare.startswith("${") or _FORMAT_SLOT_RE.fullmatch(bare)) and (
                 not _KV_CONNSTR_PW_RE.search(line, vstart, vend)):
+            continue
+        # A docs placeholder or env-var reference (``$T``, ``${DB_PASS}``, ``%DB_PASS%``,
+        # ``<password>``) names where the value comes from — it is not a credential, and the
+        # all-caps/lower-case disambiguation already rules out a literal that merely starts with
+        # the same character. Masking it shows ``***`` where the file holds the lookup, and every
+        # read-back hands that ``***`` to a rewrite that persists it. A trailing ``;`` is the
+        # shell ``;`` an unquoted lookup ends on, not value data (``password=$T;`` in a
+        # credential helper), while a literal ``;`` inside keeps the value masked.
+        if code_file and _DSN_PW_PLACEHOLDER_RE.fullmatch(bare.rstrip(";")):
             continue
         if value[0] == "{" and semicolon:
             masked = "{***}"
